@@ -434,3 +434,84 @@ def test_new_raw_arriving_during_delete_is_retained_and_next_run_recovers():
     assert code == 0
     assert not raw.documents
     assert sum(row['source_count'] for row in client.env['phone_log_10min'].documents) == 2
+
+def test_spooled_compression_matches_existing_points_and_distance():
+    from contextlib import ExitStack
+    from datetime import timedelta
+
+    day = datetime(2024, 10, 16)
+    sources = []
+    for i in range(2500):
+        row = _valid_record(day + timedelta(seconds=i // 2), f"{i:05d}")
+        row["uuid"] = f"phone-{i % 7}"
+        row["lat"] += (i // 9 % 17) * 0.0002
+        if i % 5 == 0:
+            row["beacon_id"] = "fixture"
+        sources.append(row)
+    args = (_Collection(sources), day, day + timedelta(days=1),
+            compress_phone_log.CompressionPolicy(), 1000)
+    expected, *metrics = compress_phone_log.compress_batch(*args)
+    with ExitStack() as stack:
+        spool = compress_phone_log.BatchSpool(stack)
+        in_memory, *candidate = compress_phone_log.compress_batch(*args, spool=spool)
+        assert not in_memory
+        assert list(spool.outputs()) == expected
+        assert candidate == metrics
+        assert spool.new_owners == len(sources)
+
+
+def test_disk_headroom_failure_blocks_before_target_or_source_mutation():
+    source = _valid_record(datetime(2024, 10, 16, 1))
+    client = _Client(raw_documents=[source])
+    with patch.object(compress_phone_log.shutil, "disk_usage", return_value=type("Disk", (), {"free": 0})()):
+        status, events = _run_main(client, "--cutoff", "2024-10-17", "--execute")
+    assert status == 8 and events[-1]["event"] == "blocked"
+    assert client.env["phone_log"].documents == [source]
+    assert not client.env["phone_log_10min"].documents
+
+
+def test_duplicate_source_ownership_is_rejected_before_deletion():
+    source = _valid_record(datetime(2024, 10, 16, 1))
+    output = dict(
+        source, source_count=1, source_id=source["_id"], compression_version=2
+    )
+    client = _Client([source], [dict(output, _id="a"), dict(output, _id="b")])
+    status, events = _run_main(client, "--cutoff", "2024-10-17", "--execute")
+    assert status == 5 and events[-1]["event"] == "blocked"
+    assert client.env["phone_log"].documents == [source]
+
+
+def test_partial_target_write_never_deletes_raw_and_restart_reconciles_ids():
+    from pymongo.errors import PyMongoError
+    import pytest
+    day = datetime(2024, 10, 16)
+    sources = [dict(_valid_record(day, str(i)), uuid=f"test-phone-{i}") for i in range(5)]
+    client = _Client(sources)
+    target = client.env["phone_log_10min"]
+    write = target.bulk_write
+    def partial_write(ops, **kwargs):
+        write(ops[:2], **kwargs)
+        raise PyMongoError("fixture interrupted")
+    with patch.object(target, "bulk_write", side_effect=partial_write):
+        with pytest.raises(PyMongoError):
+            _run_main(client, "--cutoff", "2024-10-17", "--execute")
+    assert client.env["phone_log"].documents == sources
+    assert len(target.documents) == 2
+    status, _ = _run_main(client, "--cutoff", "2024-10-17", "--execute")
+    assert status == 0
+    assert not client.env["phone_log"].documents
+    assert {doc["source_id"] for doc in target.documents} == {r["_id"] for r in sources}
+    assert len(target.documents) == len(sources)
+
+def test_spool_byte_limit_halts_immediately_without_deleting_or_writing():
+    from datetime import timedelta
+    day = datetime(2024, 10, 16)
+    rows = [dict(
+        _valid_record(day + timedelta(seconds=i), str(i)), uuid=f"phone-{i}",
+    ) for i in range(500)]
+    client = _Client(rows)
+    with patch.object(compress_phone_log.BatchSpool, "MAX_BYTES", 64 * 1024):
+        status, events = _run_main(client, "--cutoff", "2024-10-17", "--execute")
+    assert status == 8 and events[-1]["event"] == "blocked"
+    assert client.env["phone_log"].documents == rows
+    assert not client.env["phone_log_10min"].documents

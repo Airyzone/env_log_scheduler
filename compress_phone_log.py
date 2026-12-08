@@ -8,15 +8,21 @@ cleanup decision.
 """
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 import json
 import os
+import shutil
+import sqlite3
+import tempfile
+from itertools import islice
 import sys
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Container, Dict, Iterable, Iterator, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import pymongo
+from bson import BSON
 from pymongo import UpdateOne
 from pymongo.errors import PyMongoError
 from legacy_datetime import legacy_taiwan_now, parse_legacy_taiwan_datetime
@@ -36,6 +42,103 @@ RAW_DATETIME_INDEX = "datetime_1"
 COMPACT_DATETIME_INDEX = "datetime_1"
 COMPACT_UUID_DATETIME_INDEX = "uuid_1_datetime_1"
 INTERVAL_HOURS = 24
+
+
+class SpoolError(Exception):
+    """暫存超出安全範圍，保留來源並停止這次排程。"""
+
+
+def chunks(items: Iterable[Any], size: int) -> Iterator[List[Any]]:
+    cursor = iter(items)
+    while part := list(islice(cursor, size)):
+        yield part
+
+
+class BatchSpool:
+    """以私有磁碟暫存完整批次；不持久化重跑進度。"""
+
+    MAX_BYTES = 512 * 1024**2
+    MIN_REMAINING_BYTES = 1024**3
+
+    def __init__(self, stack: ExitStack) -> None:
+        # Linux 的 /tmp 可能是 tmpfs，避免把暫存放回記憶體。
+        base_dir = "/var/tmp" if sys.platform == "linux" else None
+        directory = stack.enter_context(
+            tempfile.TemporaryDirectory(prefix="phone-log-", dir=base_dir)
+        )
+        if shutil.disk_usage(directory).free < self.MAX_BYTES + self.MIN_REMAINING_BYTES:
+            raise SpoolError("暫存磁碟空間不足，未寫入摘要或刪除來源")
+        self.db = sqlite3.connect(os.path.join(directory, "batch.sqlite3"))
+        stack.callback(self.db.close)
+        # 暫存檔可重新建立，不需要復原日誌；不把 SQLite 暫存搬到 RAM。
+        self.db.execute("PRAGMA journal_mode=OFF")
+        self.db.execute("PRAGMA temp_store=FILE")
+        self.db.execute("PRAGMA cache_size=-4096")
+        page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
+        self.db.execute(f"PRAGMA max_page_count={self.MAX_BYTES // page_size}")
+        self.db.executescript("""
+            CREATE TABLE results (
+                seq INTEGER PRIMARY KEY, uuid TEXT NOT NULL,
+                dt TEXT NOT NULL, doc BLOB NOT NULL
+            );
+            CREATE INDEX results_order ON results(uuid, dt, seq);
+            CREATE TABLE owners (key BLOB PRIMARY KEY, prior INTEGER NOT NULL)
+            WITHOUT ROWID;
+        """)
+        self.reset()
+
+    def reset(self) -> None:
+        self.db.execute("DELETE FROM results")
+        self.db.execute("DELETE FROM owners")
+        self.db.commit()
+        self.output_count = 0
+        self.new_owners = 0
+        self.prior_owners = 0
+
+    @staticmethod
+    def id_key(identity: Any) -> bytes:
+        return BSON.encode({"id": identity})
+
+    def __contains__(self, identity: Any) -> bool:
+        return bool(self.prior_owners and self.db.execute(
+            "SELECT 1 FROM owners WHERE key = ? AND prior = 1",
+            (self.id_key(identity),),
+        ).fetchone())
+
+    def store_owners(self, row: Dict[str, Any], *, prior: bool) -> None:
+        count = row.get("source_count")
+        ids = row.get("source_ids", [row.get("source_id")])
+        if type(count) is not int or count < 1 or not isinstance(ids, list) or len(ids) != count or None in ids:
+            raise SpoolError("來源識別資訊不完整，保留 raw")
+        try:
+            self.db.executemany(
+                "INSERT INTO owners VALUES (?, ?)",
+                ((self.id_key(i), int(prior)) for i in ids),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise SpoolError("來源識別資訊重複，保留 raw") from exc
+        if prior:
+            self.prior_owners += count
+        else:
+            self.new_owners += count
+
+    def append(self, output: Dict[str, Any]) -> None:
+        self.store_owners(output, prior=False)
+        self.db.execute(
+            "INSERT INTO results(uuid, dt, doc) VALUES (?, ?, ?)",
+            (output["uuid"], output["datetime"].isoformat(), BSON.encode(output)),
+        )
+        self.output_count += 1
+
+    def outputs(self, *, chronological: bool = False) -> Iterator[Dict[str, Any]]:
+        order = "uuid, dt, seq" if chronological else "seq"
+        for (document,) in self.db.execute(f"SELECT doc FROM results ORDER BY {order}"):
+            yield dict(BSON(document).decode())
+
+    def ids(self, *, prior_only: bool = False) -> Iterator[Any]:
+        where = " WHERE prior = 1" if prior_only else ""
+        for (key,) in self.db.execute("SELECT key FROM owners" + where + " ORDER BY key"):
+            yield BSON(key).decode()["id"]
 
 
 def emit(event: str, **fields: Any) -> None:
@@ -148,10 +251,12 @@ def compress_batch(
     end: datetime,
     policy: CompressionPolicy,
     max_time_ms: int,
-    excluded_source_ids: Optional[set] = None,
+    excluded_source_ids: Optional[Container[Any]] = None,
+    spool: Optional[BatchSpool] = None,
 ) -> Tuple[List[Dict[str, Any]], int, float, float]:
     compressors: Dict[str, AdaptivePhonePathCompressor] = {}
     compacted: List[Dict[str, Any]] = []
+    append_output = compacted.append if spool is None else spool.append
     source_valid_count = 0
     source_distance_meters = 0.0
     previous_source_by_uuid: Dict[str, Dict[str, Any]] = {}
@@ -180,21 +285,22 @@ def compress_batch(
                 previous_source_by_uuid[uuid] = normalized
             output = compressor.add(record)
             if output is not None:
-                compacted.append(output)
+                append_output(output)
     finally:
         cursor.close()
 
     for compressor in compressors.values():
         output = compressor.finish()
         if output is not None:
-            compacted.append(output)
+            append_output(output)
 
     previous_compact_by_uuid: Dict[str, Dict[str, Any]] = {}
     compressed_distance_meters = 0.0
-    for output in sorted(
-        compacted,
-        key=lambda item: (item["uuid"], item["datetime"]),
-    ):
+    ordered_outputs = (
+        sorted(compacted, key=lambda item: (item["uuid"], item["datetime"]))
+        if spool is None else spool.outputs(chronological=True)
+    )
+    for output in ordered_outputs:
         previous_compact = previous_compact_by_uuid.get(output["uuid"])
         if previous_compact is not None:
             compressed_distance_meters += haversine_meters(
@@ -251,10 +357,8 @@ def write_compacted(
     outputs: Iterable[Dict[str, Any]],
     batch_size: int = 500,
 ) -> int:
-    documents = [target_document(output) for output in outputs]
     written = 0
-    for offset in range(0, len(documents), batch_size):
-        batch = documents[offset : offset + batch_size]
+    for batch in chunks((target_document(output) for output in outputs), batch_size):
         operations = [
             UpdateOne({"_id": document["_id"]}, {"$set": document}, upsert=True)
             for document in batch
@@ -347,7 +451,17 @@ def main() -> int:
         serverSelectionTimeoutMS=10000,
         appname="phone-log-compressor",
     )
-    try:
+    with ExitStack() as stack:
+        stack.callback(client.close)
+        try:
+            return run(client, args)
+        except (SpoolError, sqlite3.Error, OSError) as exc:
+            emit("blocked", reason=f"本機暫存無法完成：{exc}")
+            return 8
+
+
+def run(client: Any, args: argparse.Namespace) -> int:
+    with ExitStack() as stack:
         hello = client.admin.command("hello")
         if not hello.get("isWritablePrimary") and args.execute:
             raise SystemExit("目前連線節點不是 writable primary，停止清理")
@@ -361,6 +475,7 @@ def main() -> int:
                 f"找不到預期的 raw phone_log 索引 {RAW_DATETIME_INDEX}，停止處理"
             )
 
+        spool = BatchSpool(stack)
         if args.execute:
             compact_collection.create_index(
                 [("uuid", pymongo.ASCENDING), ("datetime", pymongo.ASCENDING)],
@@ -427,31 +542,34 @@ def main() -> int:
                 maxTimeMS=args.max_time_ms,
             )
             invalid_count = raw_count - valid_count
-            existing = list(compact_collection.aggregate([
-                {"$match": raw_query}
-            ], maxTimeMS=args.max_time_ms))
-            existing_ids = set()
-            existing_represented = 0
-            for row in existing:
-                count = row.get("source_count", 0)
-                ids = row.get("source_ids", [row.get("source_id")])
-                if (row.get("compression_version", 1) < 2 or type(count) is not int
-                        or count < 1 or len(ids) != count or None in ids
-                        or len(set(ids)) != count or existing_ids.intersection(ids)):
-                    emit("blocked", reason="舊版或來源資訊不完整的 compact 與 raw 重疊，保留 raw")
-                    return 5
-                existing_ids.update(ids)
-                existing_represented += count
-            existing_raw_count = 0
-            identity_list = list(existing_ids)
-            for offset in range(0, len(identity_list), 1000):
-                existing_raw_count += raw_collection.count_documents(
-                    {**valid_source_query, "_id": {"$in": identity_list[offset:offset + 1000]}},
+            spool.reset()
+            existing_count = 0
+            cursor = compact_collection.aggregate(
+                [{"$match": raw_query}], maxTimeMS=args.max_time_ms,
+            ).batch_size(500)
+            try:
+                for row in cursor:
+                    if row.get("compression_version", 1) < 2:
+                        emit("blocked", reason="舊版 compact 與 raw 重疊，保留 raw")
+                        return 5
+                    try:
+                        spool.store_owners(row, prior=True)
+                    except SpoolError as exc:
+                        emit("blocked", reason=str(exc))
+                        return 5
+                    existing_count += 1
+            finally:
+                cursor.close()
+            existing_raw_count = sum(
+                raw_collection.count_documents(
+                    {**valid_source_query, "_id": {"$in": identities}},
                     maxTimeMS=args.max_time_ms,
                 )
+                for identities in chunks(spool.ids(prior_only=True), 1000)
+            )
             valid_count -= existing_raw_count
             (
-                compacted,
+                _,
                 source_valid_count,
                 source_distance_meters,
                 compressed_distance_meters,
@@ -461,11 +579,10 @@ def main() -> int:
                 batch_end,
                 policy,
                 args.max_time_ms,
-                excluded_source_ids=existing_ids,
+                excluded_source_ids=spool,
+                spool=spool,
             )
-            represented = sum(
-                int(output.get("source_count") or 0) for output in compacted
-            )
+            represented = spool.new_owners
             target_count_options: Dict[str, Any] = {
                 "maxTimeMS": args.max_time_ms,
             }
@@ -488,7 +605,7 @@ def main() -> int:
                 raw_count=raw_count,
                 valid_source_count=valid_count,
                 already_represented_raw_count=existing_raw_count,
-                compressed_point_count=len(compacted),
+                compressed_point_count=spool.output_count,
                 represented_count=represented,
                 invalid_count=invalid_count,
                 existing_target_count=existing_target_count,
@@ -524,7 +641,7 @@ def main() -> int:
             # raw. If valid rows are present and the target already exists,
             # keep the original safety block; an empty compacted result can
             # safely advance past an invalid-only remainder batch.
-            if existing_target_count != len(existing):
+            if existing_target_count != existing_count:
                 emit(
                     "blocked",
                     reason="compact target 該時間批次已有資料，避免覆蓋或重複刪除",
@@ -532,9 +649,9 @@ def main() -> int:
                 )
                 return 5
 
-            written = write_compacted(compact_collection, compacted)
+            written = write_compacted(compact_collection, spool.outputs())
             compacted_total += written
-            if compacted:
+            if spool.output_count:
                 target_count = compact_collection.count_documents(
                     raw_query,
                     hint=COMPACT_DATETIME_INDEX,
@@ -543,27 +660,21 @@ def main() -> int:
                 target_represented = represented_count(
                     compact_collection, batch_start, batch_end
                 )
-                if target_count != len(existing) + len(compacted) or target_represented != existing_represented + valid_count:
+                if target_count != existing_count + spool.output_count or target_represented != spool.prior_owners + valid_count:
                     emit(
                         "blocked",
                         reason="compact target 寫入後覆蓋率驗證失敗",
                         target_count=target_count,
-                        expected_target_count=len(compacted),
+                        expected_target_count=existing_count + spool.output_count,
                         target_represented=target_represented,
                         expected_represented=valid_count,
                     )
                     return 6
 
-            source_ids = [identity for output in compacted for identity in
-                          output.get("source_ids", [output.get("source_id")])]
-            if len(source_ids) != valid_count or len(set(source_ids)) != valid_count or None in source_ids:
-                emit("blocked", reason="來源識別資訊不完整，保留 raw")
-                return 7
-            source_ids.extend(existing_ids)
             deleted_count = 0
-            for offset in range(0, len(source_ids), 1000):
+            for identities in chunks(spool.ids(), 1000):
                 delete_result = raw_collection.delete_many(
-                    {**valid_source_query, "_id": {"$in": source_ids[offset:offset + 1000]}},
+                    {**valid_source_query, "_id": {"$in": identities}},
                     comment="phone-log-compressor verified source IDs",
                 )
                 deleted_count += delete_result.deleted_count
@@ -613,8 +724,7 @@ def main() -> int:
             next_start=pending_start,
         )
         return 0
-    finally:
-        client.close()
+
 
 
 if __name__ == "__main__":
