@@ -10,7 +10,7 @@ from logging.handlers import TimedRotatingFileHandler
 import subprocess
 import sys
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 from dotenv import load_dotenv
@@ -160,10 +160,23 @@ def job_compress_phone_log():
     if retention_days < 30:
         raise ValueError("PHONE_LOG_RAW_RETENTION_DAYS 不得小於 30")
 
-    cutoff = (
-        legacy_taiwan_now().replace(microsecond=0)
-        - timedelta(days=retention_days)
-    )
+    now = legacy_taiwan_now().replace(microsecond=0)
+    cutoff = now - timedelta(days=retention_days)
+    pilot_run_date = os.environ.get("PHONE_LOG_GPS_FIRST_RUN_DATE", "").strip()
+    pilot_source_date = os.environ.get("PHONE_LOG_GPS_FIRST_SOURCE_DATE", "").strip()
+    pilot_manifest = os.environ.get("PHONE_LOG_GPS_FIRST_MANIFEST", "").strip()
+    pilot_requested = any((pilot_run_date, pilot_source_date, pilot_manifest))
+    if pilot_requested and not all((pilot_run_date, pilot_source_date, pilot_manifest)):
+        raise ValueError("GPS-first 試點缺少完整配置，保留來源")
+    pilot_active = pilot_requested and pilot_run_date == now.date().isoformat()
+    if pilot_active:
+        pilot_start = datetime.fromisoformat(pilot_source_date)
+        if pilot_start.isoformat() != pilot_source_date + "T00:00:00":
+            raise ValueError("GPS-first 試點日期只能使用 YYYY-MM-DD")
+        pilot_end = pilot_start + timedelta(days=1)
+        if pilot_end > cutoff:
+            raise ValueError("GPS-first 試點日期未達資料保留期")
+        cutoff = pilot_end
     compressor_script = os.path.join(
         os.path.dirname(__file__), "compress_phone_log.py"
     )
@@ -184,6 +197,13 @@ def job_compress_phone_log():
     execute = os.environ.get(
         "PHONE_LOG_COMPACTION_EXECUTE", "0"
     ).strip().lower()
+    if pilot_active:
+        if execute not in {"1", "true", "yes", "on"}:
+            raise ValueError("GPS-first 正式試點需要原有執行開關")
+        command[command.index("--batch-hours") + 1] = "24"
+        command[command.index("--max-batches") + 1] = "1"
+        command.extend(["--start", pilot_start.isoformat(),
+                        "--gps-first-pilot-manifest", pilot_manifest])
     if execute in {"1", "true", "yes", "on"}:
         command.append("--execute")
 

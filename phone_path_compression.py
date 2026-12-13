@@ -2,7 +2,8 @@
 
 The output is intentionally not a fixed one-point-per-ten-minutes sample.
 Stationary records can be sparse, while movement, beacon changes, and turns
-are retained so that a historical map remains useful.
+are retained by the legacy policy. GPS-first preview keeps Beacon metadata
+without using individual scan changes as GPS anchors.
 """
 
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ class CompressionPolicy:
     turn_angle_degrees: float = 45.0
     moving_interval: timedelta = timedelta(minutes=10)
     stationary_interval: timedelta = timedelta(minutes=30)
+    beacon_changes_create_anchors: bool = True
 
 
 def normalize_beacon_ids(value: Any) -> Tuple[str, ...]:
@@ -141,6 +143,9 @@ class AdaptivePhonePathCompressor:
         self._pending_beacons: Set[str] = set()
         self._pending_hours: Dict[datetime, int] = {}
         self._pending_ids: List[Any] = []
+        self._pending_sightings: Dict[str, Tuple[datetime, datetime, int]] = {}
+        self._pending_first_owned_at: Optional[datetime] = None
+        self._pending_max_gap = timedelta(0)
 
     def add(self, record: Record) -> Optional[Record]:
         current = normalize_record(record)
@@ -157,6 +162,21 @@ class AdaptivePhonePathCompressor:
             raise ValueError("phone records must be sorted by datetime")
 
         self._pending_beacons.update(current["beacons"])
+        if not self.policy.beacon_changes_create_anchors:
+            # These describe actual observations owned by this segment, not a
+            # continuous contact. The preceding GPS anchor is not counted again.
+            timestamp = current["datetime"]
+            if self._pending_first_owned_at is None:
+                self._pending_first_owned_at = timestamp
+            if self._last_raw is not None:
+                self._pending_max_gap = max(
+                    self._pending_max_gap, timestamp - self._last_raw["datetime"]
+                )
+            for beacon in set(current["beacons"]):
+                first, _, count = self._pending_sightings.get(
+                    beacon, (timestamp, timestamp, 0)
+                )
+                self._pending_sightings[beacon] = (first, timestamp, count + 1)
         hour = current["datetime"].replace(minute=0, second=0, microsecond=0)
         self._pending_hours[hour] = self._pending_hours.get(hour, 0) + 1
         self._pending_ids.append(current.get("_id"))
@@ -201,7 +221,10 @@ class AdaptivePhonePathCompressor:
             set(current["beacons"]) - set(self._last_kept["beacons"])
             or set(self._last_kept["beacons"]) - set(current["beacons"])
         )
-        if beacon_changed or distance >= self.policy.movement_distance_meters:
+        if (
+            (self.policy.beacon_changes_create_anchors and beacon_changed)
+            or distance >= self.policy.movement_distance_meters
+        ):
             return True
 
         if elapsed >= self.policy.stationary_interval:
@@ -233,6 +256,23 @@ class AdaptivePhonePathCompressor:
         }
         if self._pending_beacons:
             output["beacon_ids"] = sorted(self._pending_beacons)
+        if self._pending_first_owned_at is not None:
+            output["source_first_owned_datetime"] = self._pending_first_owned_at
+            output["source_max_observation_gap_ms"] = int(
+                self._pending_max_gap / timedelta(milliseconds=1)
+            )
+        if self._pending_sightings:
+            output["beacon_sightings"] = [
+                {
+                    "beacon_id": beacon,
+                    "first_at": first,
+                    "last_at": last,
+                    "observations": count,
+                }
+                for beacon, (first, last, count) in sorted(
+                    self._pending_sightings.items()
+                )
+            ]
         if self._pending_count > 1:
             output["source_hour_counts"] = [
                 {"datetime": hour, "count": count}
@@ -244,9 +284,18 @@ class AdaptivePhonePathCompressor:
     def _reset_pending(self, current: Record) -> None:
         self._pending_start = current
         self._pending_count = 0
-        self._pending_beacons = set(current["beacons"])
+        # A preceding anchor can define geometry, but is not a new Beacon
+        # observation owned by the next GPS-first segment. Preserve legacy rows.
+        self._pending_beacons = (
+            set(current["beacons"])
+            if self.policy.beacon_changes_create_anchors
+            else set()
+        )
         self._pending_hours = {}
         self._pending_ids = []
+        self._pending_sightings = {}
+        self._pending_first_owned_at = None
+        self._pending_max_gap = timedelta(0)
 
 
 def compress_records(

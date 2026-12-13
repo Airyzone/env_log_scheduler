@@ -117,3 +117,67 @@ def test_cross_hour_sources_keep_exact_counts_and_ownership_without_anchor_dupli
         {'datetime': datetime(2026, 8, 19, 9), 'count': 2},
     ]
     assert compressed[-1]['source_ids'] == [row['_id'] for row in records[1:]]
+
+
+def test_gps_first_ignores_beacon_flapping_but_keeps_sightings_and_coverage():
+    start = datetime(2024, 8, 17, 2, 59, 55)
+    data = [_record(start + timedelta(seconds=i), beacon_id=("a" if i % 2 else "b"))
+            for i in range(12)]
+    old = compress_records(data)
+    new = compress_records(data, CompressionPolicy(beacon_changes_create_anchors=False))
+    assert len(old) == 12 and len(new) == 2
+    assert new[0]["source_id"] == data[0]["_id"]
+    assert new[-1]["source_ids"] == [row["_id"] for row in data[1:]]
+    assert new[-1]["source_hour_counts"] == [
+        {"datetime": start.replace(minute=0, second=0), "count": 4},
+        {"datetime": start.replace(hour=3, minute=0, second=0), "count": 7},
+    ]
+    assert set(new[-1]["beacon_ids"]) == {"a", "b"}
+    sightings = {item["beacon_id"]: item for item in new[-1]["beacon_sightings"]}
+    assert sightings["a"] == dict(beacon_id="a", first_at=data[1]["datetime"],
+                                    last_at=data[11]["datetime"], observations=6)
+    assert sightings["b"]["observations"] == 5  # preceding anchor isn't counted twice
+
+
+def test_gps_first_preserves_movement_even_with_different_beacons():
+    start = datetime(2024, 8, 17)
+    data = [_record(start + timedelta(seconds=i), lat=25.033 + i * 0.0004,
+                    beacon_id=str(i)) for i in range(5)]
+    assert [row["datetime"] for row in compress_records(
+        data, CompressionPolicy(beacon_changes_create_anchors=False)
+    )] == [row["datetime"] for row in data]
+
+
+def test_gps_first_distinguishes_sparse_anchors_from_a_real_reporting_gap():
+    start = datetime(2024, 8, 17, 8)
+    policy = CompressionPolicy(beacon_changes_create_anchors=False)
+    frequent = [_record(start + timedelta(seconds=t)) for t in range(0, 601, 30)]
+    sparse = [_record(start), _record(start + timedelta(minutes=10))]
+    full, gapped = [compress_records(rows, policy) for rows in (frequent, sparse)]
+    assert [row["datetime"] for row in full] == [row["datetime"] for row in gapped]
+    assert full[-1]["source_first_owned_datetime"] == start + timedelta(seconds=30)
+    assert gapped[-1]["source_first_owned_datetime"] == start + timedelta(minutes=10)
+    assert full[-1]["source_max_observation_gap_ms"] == 30_000
+    assert gapped[-1]["source_max_observation_gap_ms"] == 600_000
+    assert "source_max_observation_gap_ms" not in compress_records(frequent)[-1]
+
+
+
+def test_gps_first_does_not_carry_beacon_to_the_next_anchor():
+    start = datetime(2024, 8, 18)
+    records = [
+        {"_id": "first", "uuid": "fixture", "datetime": start,
+         "lat": 23.0, "lon": 120.0, "beacon_id": "only-at-first"},
+        {"_id": "next", "uuid": "fixture",
+         "datetime": start + timedelta(minutes=30),
+         "lat": 23.0, "lon": 120.0},
+    ]
+    output = compress_records(
+        records, CompressionPolicy(beacon_changes_create_anchors=False)
+    )
+    assert len(output) == 2
+    assert output[0]["beacon_ids"] == ["only-at-first"]
+    assert output[0]["beacon_sightings"][0]["observations"] == 1
+    assert "beacon_ids" not in output[1]
+    assert "beacon_sightings" not in output[1]
+    assert compress_records(records)[1]["beacon_ids"] == ["only-at-first"]

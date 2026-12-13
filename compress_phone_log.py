@@ -10,7 +10,9 @@ cleanup decision.
 import argparse
 from contextlib import ExitStack
 from datetime import datetime, timedelta
+import hashlib
 import json
+from pathlib import Path
 import os
 import shutil
 import sqlite3
@@ -134,6 +136,13 @@ class BatchSpool:
         order = "uuid, dt, seq" if chronological else "seq"
         for (document,) in self.db.execute(f"SELECT doc FROM results ORDER BY {order}"):
             yield dict(BSON(document).decode())
+
+    def owner_ids_digest(self) -> str:
+        digest = hashlib.sha256()
+        # BSON ID records are length-delimited and sorted by binary key.
+        for (key,) in self.db.execute("SELECT key FROM owners ORDER BY key"):
+            digest.update(key)
+        return digest.hexdigest()
 
     def ids(self, *, prior_only: bool = False) -> Iterator[Any]:
         where = " WHERE prior = 1" if prior_only else ""
@@ -316,7 +325,9 @@ def compress_batch(
     )
 
 
-def target_document(output: Dict[str, Any]) -> Dict[str, Any]:
+def target_document(
+    output: Dict[str, Any], *, gps_first: bool = False
+) -> Dict[str, Any]:
     source_id = output.get("source_id")
     identity = "|".join(
         (
@@ -328,7 +339,9 @@ def target_document(output: Dict[str, Any]) -> Dict[str, Any]:
     document = dict(output)
     document["_id"] = identity
     document["compression_version"] = 2
-    document["compression_mode"] = "adaptive_movement_turn_beacon"
+    document["compression_mode"] = (
+        "adaptive_gps_first" if gps_first else "adaptive_movement_turn_beacon"
+    )
     return document
 
 
@@ -356,9 +369,14 @@ def write_compacted(
     collection: Any,
     outputs: Iterable[Dict[str, Any]],
     batch_size: int = 500,
+    *,
+    gps_first: bool = False,
 ) -> int:
     written = 0
-    for batch in chunks((target_document(output) for output in outputs), batch_size):
+    for batch in chunks(
+        (target_document(output, gps_first=gps_first) for output in outputs),
+        batch_size,
+    ):
         operations = [
             UpdateOne({"_id": document["_id"]}, {"$set": document}, upsert=True)
             for document in batch
@@ -415,6 +433,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="單次 Mongo 查詢最長時間，預設 120 秒",
     )
     parser.add_argument(
+        "--gps-first-preview",
+        action="store_true",
+        help="唯讀試算：Beacon 觀測不單獨產生 GPS 點，不可併用 --execute",
+    )
+    parser.add_argument(
+        "--gps-first-pilot-manifest",
+        type=Path,
+        help="驗證過還原的單日原始備份清冊；試點一次只能處理清冊上的完整日期",
+    )
+    parser.add_argument(
         "--execute",
         action="store_true",
         help="實際寫入 phone_log_10min 並刪除已驗證的 raw rows",
@@ -422,8 +450,43 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def verified_gps_first_recovery(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
+    manifest_path = args.gps_first_pilot_manifest
+    if manifest_path is None:
+        return None
+    if not args.execute or args.gps_first_preview or args.batch_hours != 24 or args.max_batches != 1:
+        raise SystemExit("GPS-first 試點必須明確執行一個完整日期")
+    if args.start is None or args.start != floor_to_batch(args.start, 24) or args.cutoff != args.start + timedelta(days=1):
+        raise SystemExit("GPS-first 試點時窗必須正好一個完整日期")
+    try:
+        if manifest_path.stat().st_size > 65_536:
+            raise ValueError("清冊過大")
+        manifest = json.loads(manifest_path.read_text())
+        fields = ("backup_sha256", "valid_source_ids_sha256")
+        if (
+            manifest.get("date") != args.start.date().isoformat()
+            or manifest.get("restore_verified") is not True
+            or type(manifest.get("valid_source_count")) is not int
+            or not 0 < manifest["valid_source_count"] <= 600_000
+            or not all(isinstance(manifest.get(k), str) and len(manifest[k]) == 64
+                       and all(c in "0123456789abcdef" for c in manifest[k]) for k in fields)
+        ):
+            raise ValueError("清冊日期、還原驗證、雜湊或來源筆數不符")
+        path = Path(manifest["backup_path"])
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError("找不到備份檔")
+        with path.open("rb") as backup:
+            if hashlib.file_digest(backup, "sha256").hexdigest() != manifest["backup_sha256"]:
+                raise ValueError("備份雜湊不符")
+        return manifest
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise SystemExit("GPS-first 試點未通過原始備份驗證") from None
+
+
 def main() -> int:
     args = build_parser().parse_args()
+    if args.gps_first_preview and args.execute:
+        raise SystemExit("GPS-first 尚在驗證，只能唯讀預覽")
     if args.batch_hours <= 0 or 24 % args.batch_hours != 0:
         raise SystemExit("--batch-hours 必須是 24 的正整數因數，例如 1、6、12、24")
     if args.max_batches <= 0:
@@ -442,6 +505,8 @@ def main() -> int:
             f"至少必須保留 {args.minimum_retention_days} 天，"
             f"目前最晚允許 {latest_allowed_cutoff.isoformat()}"
         )
+
+    args.gps_first_recovery = verified_gps_first_recovery(args)
 
     mongodb_url = ensure_direct_connection(
         os.environ.get("MONGODB_URL", DEFAULT_MONGODB_URL)
@@ -466,6 +531,7 @@ def run(client: Any, args: argparse.Namespace) -> int:
         if not hello.get("isWritablePrimary") and args.execute:
             raise SystemExit("目前連線節點不是 writable primary，停止清理")
 
+        gps_first = args.gps_first_preview or args.gps_first_recovery is not None
         db = client.env
         raw_collection = db[RAW_COLLECTION]
         compact_collection = db[COMPACT_COLLECTION]
@@ -496,12 +562,16 @@ def run(client: Any, args: argparse.Namespace) -> int:
             start=args.start,
             replica_set=hello.get("setName"),
             compact_collection=COMPACT_COLLECTION,
+            gps_first_preview=args.gps_first_preview,
+            gps_first_pilot=args.gps_first_recovery is not None,
         )
 
         processed_batches = 0
         deleted_total = 0
         compacted_total = 0
-        policy = CompressionPolicy()
+        policy = CompressionPolicy(
+            beacon_changes_create_anchors=not gps_first
+        )
         next_batch_start = (
             floor_to_batch(args.start, args.batch_hours)
             if args.start is not None
@@ -560,6 +630,9 @@ def run(client: Any, args: argparse.Namespace) -> int:
                     existing_count += 1
             finally:
                 cursor.close()
+            if args.gps_first_recovery is not None and existing_count:
+                emit("blocked", reason="GPS-first 首日試點不覆寫或接管已有摘要")
+                return 5
             existing_raw_count = sum(
                 raw_collection.count_documents(
                     {**valid_source_query, "_id": {"$in": identities}},
@@ -597,6 +670,12 @@ def run(client: Any, args: argparse.Namespace) -> int:
                 and invalid_count >= 0
             )
 
+            preview_stats = {}
+            if gps_first:
+                preview_stats["encoded_bson_bytes_excluding_indexes"] = sum(
+                    len(BSON.encode(target_document(row, gps_first=True)))
+                    for row in spool.outputs()
+                )
             emit(
                 "batch_audit",
                 batch=processed_batches + 1,
@@ -606,6 +685,7 @@ def run(client: Any, args: argparse.Namespace) -> int:
                 valid_source_count=valid_count,
                 already_represented_raw_count=existing_raw_count,
                 compressed_point_count=spool.output_count,
+                **preview_stats,
                 represented_count=represented,
                 invalid_count=invalid_count,
                 existing_target_count=existing_target_count,
@@ -649,7 +729,16 @@ def run(client: Any, args: argparse.Namespace) -> int:
                 )
                 return 5
 
-            written = write_compacted(compact_collection, spool.outputs())
+            recovery = args.gps_first_recovery
+            if recovery is not None and (
+                spool.new_owners != recovery["valid_source_count"]
+                or spool.owner_ids_digest() != recovery["valid_source_ids_sha256"]
+            ):
+                emit("blocked", reason="來源集合與已驗證備份清冊不符，未寫摘要或刪 raw")
+                return 9
+            written = write_compacted(
+                compact_collection, spool.outputs(), gps_first=gps_first
+            )
             compacted_total += written
             if spool.output_count:
                 target_count = compact_collection.count_documents(

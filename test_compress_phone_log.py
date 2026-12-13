@@ -515,3 +515,93 @@ def test_spool_byte_limit_halts_immediately_without_deleting_or_writing():
     assert status == 8 and events[-1]["event"] == "blocked"
     assert client.env["phone_log"].documents == rows
     assert not client.env["phone_log_10min"].documents
+
+
+def test_gps_first_preview_rejects_execute_before_database_connection():
+    import pytest
+    with patch.object(sys, "argv", ["compress_phone_log.py", "--cutoff",
+                      "2024-10-17T00:00:00", "--gps-first-preview", "--execute"]), \
+         patch.object(compress_phone_log.pymongo, "MongoClient") as connect:
+        with pytest.raises(SystemExit, match="只能唯讀預覽"):
+            compress_phone_log.main()
+        connect.assert_not_called()
+
+
+def test_gps_first_preview_uses_production_entry_point_without_writes():
+    from datetime import timedelta
+    start = datetime(2024, 10, 16, 1)
+    rows = []
+    for i in range(8):
+        row = _valid_record(start + timedelta(seconds=i))
+        row["_id"] = f"r{i}"
+        row["beacon_id"] = "a" if i % 2 else "b"
+        rows.append(row)
+    client = _Client(raw_documents=rows)
+    code, events = _run_main(client, "--cutoff", "2024-10-17T00:00:00",
+                             "--gps-first-preview")
+    assert code == 0
+    audit = next(row for row in events if row["event"] == "batch_audit")
+    assert audit["compressed_point_count"] == 2
+    assert audit["encoded_bson_bytes_excluding_indexes"] > 0
+    assert audit["represented_count"] == 8 and audit["coverage_matches"]
+    assert client.env["phone_log"].documents == rows
+    assert not client.env["phone_log_10min"].documents
+
+
+def _gps_pilot_args(tmp_path, rows):
+    import hashlib
+    from bson import BSON
+    backup = tmp_path / "restored-source.bson"
+    backup.write_bytes(b"".join(BSON.encode(row) for row in rows))
+    source_keys = sorted(BSON.encode({"id": row["_id"]}) for row in rows)
+    manifest = tmp_path / "verified.json"
+    manifest.write_text(json.dumps(dict(
+        date="2024-10-16", restore_verified=True,
+        backup_path=str(backup), backup_sha256=hashlib.sha256(backup.read_bytes()).hexdigest(),
+        valid_source_count=len(rows),
+        valid_source_ids_sha256=hashlib.sha256(b"".join(source_keys)).hexdigest(),
+    )))
+    return ["--start", "2024-10-16", "--cutoff", "2024-10-17",
+            "--gps-first-pilot-manifest", str(manifest), "--execute"], backup
+
+
+def test_gps_pilot_exact_day_uses_gps_first_and_preserves_other_dates(tmp_path):
+    from datetime import timedelta
+    start = datetime(2024, 10, 16, 1)
+    rows = [dict(_valid_record(start + timedelta(seconds=i), str(i)),
+                 beacon_id=f"b{i%2}") for i in range(8)]
+    next_day = _valid_record(start + timedelta(days=1), "next-day")
+    args, _ = _gps_pilot_args(tmp_path, rows)
+    client = _Client(raw_documents=[*rows, next_day])
+
+    code, events = _run_main(client, *args)
+
+    assert code == 0
+    assert len(client.env["phone_log_10min"].documents) == 2
+    assert {d["compression_mode"] for d in client.env["phone_log_10min"].documents} == {"adaptive_gps_first"}
+    assert client.env["phone_log"].documents == [next_day]
+    assert next(e["deleted_total"] for e in events if e["event"] == "batch_deleted") == 8
+
+
+def test_gps_pilot_refuses_unbacked_late_source_without_writing(tmp_path):
+    start = datetime(2024, 10, 16, 1)
+    backed = _valid_record(start, "backed")
+    args, _ = _gps_pilot_args(tmp_path, [backed])
+    late = _valid_record(start, "late")
+    client = _Client(raw_documents=[backed, late])
+    code, events = _run_main(client, *args)
+    assert code == 9
+    assert events[-1]["event"] == "blocked"
+    assert len(client.env["phone_log"].documents) == 2
+    assert not client.env["phone_log_10min"].documents
+
+
+def test_gps_pilot_refuses_tampered_backup_before_connecting(tmp_path):
+    import pytest
+    args, backup = _gps_pilot_args(tmp_path, [_valid_record(datetime(2024, 10, 16, 1))])
+    backup.write_bytes(b"altered")
+    with patch.object(sys, "argv", ["compress_phone_log.py", *args]), \
+         patch.object(compress_phone_log.pymongo, "MongoClient") as connect:
+        with pytest.raises(SystemExit, match="未通過原始備份驗證"):
+            compress_phone_log.main()
+        connect.assert_not_called()

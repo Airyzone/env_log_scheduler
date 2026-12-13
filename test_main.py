@@ -243,3 +243,47 @@ def test_sensor_failure_does_not_skip_independent_phone_backfill():
         main.job_build_log_10min()
     prune.assert_not_called()
     phone.assert_called_once_with()
+
+
+def test_gps_first_pilot_uses_one_source_day_only_on_armed_scheduler_date(monkeypatch):
+    from datetime import datetime
+    for key, value in {
+        "PHONE_LOG_COMPACTION_ENABLED": "1",
+        "PHONE_LOG_COMPACTION_EXECUTE": "1",
+        "PHONE_LOG_COMPACTION_MAX_BATCHES": "7",
+        "PHONE_LOG_GPS_FIRST_RUN_DATE": "2026-12-13",
+        "PHONE_LOG_GPS_FIRST_SOURCE_DATE": "2024-08-17",
+        "PHONE_LOG_GPS_FIRST_MANIFEST": "/verified/one-day.json",
+    }.items():
+        monkeypatch.setenv(key, value)
+    with patch("main.subprocess.run") as run, patch("main.legacy_taiwan_now") as now:
+        run.return_value = Mock(returncode=0, stdout='{"event":"complete"}', stderr="")
+        now.return_value = datetime(2026, 12, 13, 3, 0)
+        main.job_compress_phone_log()
+        command = run.call_args.args[0]
+        assert command[command.index("--start") + 1] == "2024-08-17T00:00:00"
+        assert command[command.index("--cutoff") + 1] == "2024-08-18T00:00:00"
+        assert command[command.index("--max-batches") + 1] == "1"
+        assert "--gps-first-pilot-manifest" in command and "--execute" in command
+        now.return_value = datetime(2026, 12, 14, 3, 0)
+        main.job_compress_phone_log()
+        assert "--gps-first-pilot-manifest" not in run.call_args.args[0]
+
+
+
+def test_phone_pilot_never_changes_sensor_log_prune_cutoff(monkeypatch):
+    from datetime import datetime, timedelta
+
+    now = datetime(2026, 12, 14, 3)
+    monkeypatch.setenv("RAW_LOG_RETENTION_DAYS", "90")
+    monkeypatch.setenv("PHONE_LOG_GPS_FIRST_RUN_DATE", "2026-12-14")
+    monkeypatch.setenv("PHONE_LOG_GPS_FIRST_SOURCE_DATE", "2024-08-18")
+    monkeypatch.setenv("PHONE_LOG_GPS_FIRST_MANIFEST", "/fixture/verified.json")
+    with patch("main.legacy_taiwan_now", return_value=now), patch(
+        "main.subprocess.run", return_value=Mock(stdout="", stderr="")
+    ) as run:
+        main.job_prune_raw_log()
+    command = run.call_args.args[0]
+    assert command[command.index("--cutoff") + 1] == (
+        now - timedelta(days=90)
+    ).isoformat()
