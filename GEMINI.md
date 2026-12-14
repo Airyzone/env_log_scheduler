@@ -1,9 +1,3 @@
-# GEMINI.md - Python Scheduler (env_log_scheduler)
+# Gemini 專案入口
 
-Read these files in order:
-
-1. `/Users/ford/Documents/Code/AGENTS.md`
-2. `/Users/ford/Documents/Code/Python/env_log_scheduler/AGENTS.md`
-
-This file exists only as a Gemini discovery entrypoint. If instructions conflict,
-follow `AGENTS.md`.
+讀 [工作區共用指引](../../AGENTS.md)（若可存取）與本 repo 的 [AGENTS.md](AGENTS.md)。
