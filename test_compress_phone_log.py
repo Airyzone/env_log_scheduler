@@ -86,6 +86,9 @@ class _Collection:
             matches.sort(key=lambda item: item.get(field), reverse=direction < 0)
         return dict(matches[0])
 
+    def find(self, query, **_kwargs):
+        return _Cursor([dict(row) for row in self.documents if _matches(row, query)])
+
     def count_documents(self, query, **_kwargs):
         return sum(1 for doc in self.documents if _matches(doc, query))
 
@@ -603,5 +606,56 @@ def test_gps_pilot_refuses_tampered_backup_before_connecting(tmp_path):
     with patch.object(sys, "argv", ["compress_phone_log.py", *args]), \
          patch.object(compress_phone_log.pymongo, "MongoClient") as connect:
         with pytest.raises(SystemExit, match="未通過原始備份驗證"):
+            compress_phone_log.main()
+        connect.assert_not_called()
+
+
+def test_hybrid_pilot_full_content_verified_and_one_day_only(tmp_path):
+    from datetime import timedelta
+    start = datetime(2024, 10, 16, 1)
+    rows = [dict(_valid_record(start + timedelta(seconds=i), str(i)),
+                 beacon_id=f"b{i%2}") for i in range(12)]
+    args, _ = _gps_pilot_args(tmp_path, rows)
+    args[args.index("--gps-first-pilot-manifest")] = "--hybrid-pilot-manifest"
+    after = _valid_record(start + timedelta(days=1), "next")
+    client = _Client(raw_documents=[*rows, after])
+    code, events = _run_main(client, *args)
+    assert code == 0
+    assert client.env["phone_log"].documents == [after]
+    summaries = client.env["phone_log_10min"].documents
+    assert {d["compression_mode"] for d in summaries} == {"adaptive_gps_hybrid"}
+    assert sum(d["source_count"] for d in summaries) == len(rows)
+
+
+def test_hybrid_pilot_modified_content_same_ids_never_deletes(tmp_path):
+    start = datetime(2024, 10, 16, 1)
+    rows = [_valid_record(start, "same-id")]
+    args, _ = _gps_pilot_args(tmp_path, rows)
+    args[args.index("--gps-first-pilot-manifest")] = "--hybrid-pilot-manifest"
+    changed = [dict(rows[0], lat=26.1)]
+    client = _Client(raw_documents=changed)
+    code, _ = _run_main(client, *args)
+    assert code == 9
+    assert client.env["phone_log"].documents == changed
+    assert not client.env["phone_log_10min"].documents
+
+
+def test_hybrid_target_mismatch_never_deletes(tmp_path):
+    rows = [_valid_record(datetime(2024, 10, 16, 1), "same-id")]
+    args, _ = _gps_pilot_args(tmp_path, rows)
+    args[args.index("--gps-first-pilot-manifest")] = "--hybrid-pilot-manifest"
+    client = _Client(raw_documents=rows)
+    with patch.object(compress_phone_log, "verified_hybrid_target", return_value=False):
+        code, _ = _run_main(client, *args)
+    assert code == 9
+    assert client.env["phone_log"].documents == rows
+
+
+def test_hybrid_preview_cannot_execute():
+    import pytest
+    with patch.object(sys, "argv", ["compress_phone_log.py", "--cutoff",
+                      "2024-10-17T00:00:00", "--hybrid-preview", "--execute"]), \
+         patch.object(compress_phone_log.pymongo, "MongoClient") as connect:
+        with pytest.raises(SystemExit, match="只能單獨唯讀預覽"):
             compress_phone_log.main()
         connect.assert_not_called()

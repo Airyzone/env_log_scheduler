@@ -287,3 +287,27 @@ def test_phone_pilot_never_changes_sensor_log_prune_cutoff(monkeypatch):
     assert command[command.index("--cutoff") + 1] == (
         now - timedelta(days=90)
     ).isoformat()
+
+
+def test_hybrid_pilot_is_armed_for_one_night_only(monkeypatch):
+    from datetime import datetime
+    for key, value in {
+        "PHONE_LOG_COMPACTION_ENABLED": "1",
+        "PHONE_LOG_COMPACTION_EXECUTE": "1",
+        "PHONE_LOG_COMPACTION_MAX_BATCHES": "1",
+        "PHONE_LOG_GPS_FIRST_RUN_DATE": "2026-12-23",
+        "PHONE_LOG_GPS_FIRST_SOURCE_DATE": "2024-08-27",
+        "PHONE_LOG_GPS_FIRST_MANIFEST": "/verified/one-day.json",
+        "PHONE_LOG_PILOT_MODE": "hybrid",
+    }.items():
+        monkeypatch.setenv(key, value)
+    with patch("main.subprocess.run") as run, patch("main.legacy_taiwan_now") as now:
+        run.return_value = Mock(returncode=0, stdout='{"event":"complete"}', stderr="")
+        now.return_value = datetime(2026, 12, 23, 3, 0)
+        main.job_compress_phone_log()
+        command = run.call_args.args[0]
+        assert "--hybrid-pilot-manifest" in command and "--execute" in command
+        assert command[command.index("--max-batches")+1] == "1"
+        now.return_value = datetime(2026, 12, 24, 3, 0)
+        main.job_compress_phone_log()
+        assert "--hybrid-pilot-manifest" not in run.call_args.args[0]

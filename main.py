@@ -165,6 +165,9 @@ def job_compress_phone_log():
     pilot_run_date = os.environ.get("PHONE_LOG_GPS_FIRST_RUN_DATE", "").strip()
     pilot_source_date = os.environ.get("PHONE_LOG_GPS_FIRST_SOURCE_DATE", "").strip()
     pilot_manifest = os.environ.get("PHONE_LOG_GPS_FIRST_MANIFEST", "").strip()
+    pilot_mode = os.environ.get("PHONE_LOG_PILOT_MODE", "gps_first").strip()
+    if pilot_mode not in {"gps_first", "hybrid"}:
+        raise ValueError("未知 phone_log 試點模式，保留來源")
     pilot_requested = any((pilot_run_date, pilot_source_date, pilot_manifest))
     if pilot_requested and not all((pilot_run_date, pilot_source_date, pilot_manifest)):
         raise ValueError("GPS-first 試點缺少完整配置，保留來源")
@@ -202,8 +205,10 @@ def job_compress_phone_log():
             raise ValueError("GPS-first 正式試點需要原有執行開關")
         command[command.index("--batch-hours") + 1] = "24"
         command[command.index("--max-batches") + 1] = "1"
+        manifest_flag = ("--hybrid-pilot-manifest" if pilot_mode == "hybrid"
+                         else "--gps-first-pilot-manifest")
         command.extend(["--start", pilot_start.isoformat(),
-                        "--gps-first-pilot-manifest", pilot_manifest])
+                        manifest_flag, pilot_manifest])
     if execute in {"1", "true", "yes", "on"}:
         command.append("--execute")
 

@@ -181,3 +181,49 @@ def test_gps_first_does_not_carry_beacon_to_the_next_anchor():
     assert "beacon_ids" not in output[1]
     assert "beacon_sightings" not in output[1]
     assert compress_records(records)[1]["beacon_ids"] == ["only-at-first"]
+
+
+def test_hybrid_preserves_short_turnback_and_observation_hole_and_ownership():
+    from phone_path_compression import HybridPhonePathCompressor
+    start = datetime(2024, 8, 17, 0, 59, 50)
+    samples = [(0, 0), (5, 8), (10, 18), (15, 26), (20, 13), (25, 0),
+               (26, 0), (27, 0), (29, 0), (390, 0), (400, 0), (410, 0), (420, 0)]
+    records = [_record(start + timedelta(seconds=t), lat=25 + m/111195,
+                       beacon_id="a" if i % 2 else "b")
+               for i, (t, m) in enumerate(samples)]
+    compressor = HybridPhonePathCompressor(CompressionPolicy(
+        beacon_changes_create_anchors=False, hybrid_gps_windows=True))
+    outputs = [point for row in records for point in compressor.add(row)]
+    outputs.extend(compressor.finish())
+    ids = [identity for point in outputs
+           for identity in point.get("source_ids", [point["source_id"]])]
+    assert ids == [row["_id"] for row in records]
+    anchors = {point["source_id"]: point for point in outputs}
+    for i in (0, 3, 8, 9, len(records)-1):
+        assert records[i]["_id"] in anchors
+    assert anchors[records[9]["_id"]]["source_max_observation_gap_ms"] == 361000
+    assert sum(x["source_count"] for x in outputs) == len(records)
+    assert sum(x["observations"] for row in outputs for x in row["beacon_sightings"]) == len(records)
+
+
+def test_hybrid_stationary_window_and_pending_limit():
+    from phone_path_compression import HybridPhonePathCompressor
+    start = datetime(2024, 8, 17)
+    records = [_record(start + timedelta(seconds=i), beacon_id=str(i % 2))
+               for i in range(180)]
+    compressor = HybridPhonePathCompressor(CompressionPolicy(
+        beacon_changes_create_anchors=False, hybrid_gps_windows=True))
+    outputs = []
+    for row in records:
+        outputs.extend(compressor.add(row))
+    outputs.extend(compressor.finish())
+    assert len(outputs) == 2
+    assert sum(x["source_count"] for x in outputs) == 180
+    compressor = HybridPhonePathCompressor(CompressionPolicy(
+        beacon_changes_create_anchors=False, hybrid_gps_windows=True))
+    compressor.MAX_WINDOW_ROWS = 3
+    import pytest
+    for row in records[:3]:
+        compressor.add(row)
+    with pytest.raises(ValueError, match="window row limit"):
+        compressor.add(records[3])

@@ -31,6 +31,7 @@ from legacy_datetime import legacy_taiwan_now, parse_legacy_taiwan_datetime
 
 from phone_path_compression import (
     AdaptivePhonePathCompressor,
+    HybridPhonePathCompressor,
     CompressionPolicy,
     haversine_meters,
     normalize_record,
@@ -264,6 +265,8 @@ def compress_batch(
     spool: Optional[BatchSpool] = None,
 ) -> Tuple[List[Dict[str, Any]], int, float, float]:
     compressors: Dict[str, AdaptivePhonePathCompressor] = {}
+    hybrids: Dict[str, HybridPhonePathCompressor] = {}
+    buffered_rows = 0
     compacted: List[Dict[str, Any]] = []
     append_output = compacted.append if spool is None else spool.append
     source_valid_count = 0
@@ -279,10 +282,6 @@ def compress_batch(
             if excluded_source_ids and record.get("_id") in excluded_source_ids:
                 continue
             uuid = str(record.get("uuid") or "").strip()
-            compressor = compressors.get(uuid)
-            if compressor is None:
-                compressor = AdaptivePhonePathCompressor(policy)
-                compressors[uuid] = compressor
             source_valid_count += 1
             normalized = normalize_record(record)
             if normalized is not None:
@@ -292,11 +291,36 @@ def compress_batch(
                         previous_source, normalized
                     )
                 previous_source_by_uuid[uuid] = normalized
-            output = compressor.add(record)
-            if output is not None:
-                append_output(output)
+            if policy.hybrid_gps_windows:
+                hybrid = hybrids.get(uuid)
+                if hybrid is None:
+                    if len(hybrids) >= 1024:
+                        raise SpoolError("hybrid UUID limit exceeded")
+                    hybrid = hybrids[uuid] = HybridPhonePathCompressor(policy)
+                before = hybrid.retained_rows
+                try:
+                    if len(BSON.encode(record)) > 4096:
+                        raise SpoolError("hybrid input row byte limit exceeded")
+                    for output in hybrid.add(record):
+                        append_output(output)
+                except ValueError as exc:
+                    raise SpoolError(str(exc)) from exc
+                buffered_rows += hybrid.retained_rows - before
+                if buffered_rows > 32768:
+                    raise SpoolError("hybrid global retained row limit exceeded")
+            else:
+                compressor = compressors.get(uuid)
+                if compressor is None:
+                    compressor = compressors[uuid] = AdaptivePhonePathCompressor(policy)
+                output = compressor.add(record)
+                if output is not None:
+                    append_output(output)
     finally:
         cursor.close()
+
+    for hybrid in hybrids.values():
+        for output in hybrid.finish():
+            append_output(output)
 
     for compressor in compressors.values():
         output = compressor.finish()
@@ -326,7 +350,7 @@ def compress_batch(
 
 
 def target_document(
-    output: Dict[str, Any], *, gps_first: bool = False
+    output: Dict[str, Any], *, gps_first: bool = False, hybrid: bool = False
 ) -> Dict[str, Any]:
     source_id = output.get("source_id")
     identity = "|".join(
@@ -340,7 +364,9 @@ def target_document(
     document["_id"] = identity
     document["compression_version"] = 2
     document["compression_mode"] = (
-        "adaptive_gps_first" if gps_first else "adaptive_movement_turn_beacon"
+        "adaptive_gps_hybrid" if hybrid else (
+            "adaptive_gps_first" if gps_first else "adaptive_movement_turn_beacon"
+        )
     )
     return document
 
@@ -371,10 +397,11 @@ def write_compacted(
     batch_size: int = 500,
     *,
     gps_first: bool = False,
+    hybrid: bool = False,
 ) -> int:
     written = 0
     for batch in chunks(
-        (target_document(output, gps_first=gps_first) for output in outputs),
+        (target_document(output, gps_first=gps_first, hybrid=hybrid) for output in outputs),
         batch_size,
     ):
         operations = [
@@ -385,6 +412,37 @@ def write_compacted(
             collection.bulk_write(operations, ordered=False)
             written += len(operations)
     return written
+
+
+def source_backup_matches(collection: Any, query: Dict[str, Any],
+                          manifest: Dict[str, Any], max_time_ms: int) -> bool:
+    """Verify exact same bounded full BSON stream as the restorable backup."""
+    digest = hashlib.sha256()
+    size = 0
+    cursor = collection.find(query, hint=RAW_DATETIME_INDEX,
+                             max_time_ms=max_time_ms, batch_size=2000)
+    try:
+        for row in cursor:
+            data = BSON.encode(row)
+            size += len(data)
+            if size > 128 * 1024**2:
+                return False
+            digest.update(data)
+    finally:
+        cursor.close()
+    return digest.hexdigest() == manifest["backup_sha256"]
+
+
+def verified_hybrid_target(collection: Any, outputs: Iterable[Dict[str, Any]]) -> bool:
+    """Confirm every persisted compact document, not merely aggregate counts."""
+    for batch in chunks((target_document(row, gps_first=True, hybrid=True)
+                         for row in outputs), 500):
+        saved = {row["_id"]: row for row in collection.find(
+            {"_id": {"$in": [row["_id"] for row in batch]}}
+        )}
+        if saved != {row["_id"]: row for row in batch}:
+            return False
+    return True
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -438,9 +496,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="唯讀試算：Beacon 觀測不單獨產生 GPS 點，不可併用 --execute",
     )
     parser.add_argument(
+        "--hybrid-preview", action="store_true",
+        help="有界 GPS 混合版唯讀試算，不可併用 --execute、GPS-first 試點或預覽",
+    )
+    parser.add_argument(
         "--gps-first-pilot-manifest",
         type=Path,
         help="驗證過還原的單日原始備份清冊；試點一次只能處理清冊上的完整日期",
+    )
+    parser.add_argument(
+        "--hybrid-pilot-manifest", type=Path,
+        help="單日混合版試點：完整原始備份已驗證還原且內容雜湊相符",
     )
     parser.add_argument(
         "--execute",
@@ -451,7 +517,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def verified_gps_first_recovery(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
-    manifest_path = args.gps_first_pilot_manifest
+    hybrid_manifest = getattr(args, "hybrid_pilot_manifest", None)
+    if hybrid_manifest and (args.gps_first_pilot_manifest or args.hybrid_preview):
+        raise SystemExit("不可混用兩種試點或預覽")
+    manifest_path = hybrid_manifest or args.gps_first_pilot_manifest
     if manifest_path is None:
         return None
     if not args.execute or args.gps_first_preview or args.batch_hours != 24 or args.max_batches != 1:
@@ -485,6 +554,8 @@ def verified_gps_first_recovery(args: argparse.Namespace) -> Optional[Dict[str, 
 
 def main() -> int:
     args = build_parser().parse_args()
+    if args.hybrid_preview and (args.execute or args.gps_first_preview or args.gps_first_pilot_manifest or args.hybrid_pilot_manifest):
+        raise SystemExit("混合版尚在驗證，只能單獨唯讀預覽")
     if args.gps_first_preview and args.execute:
         raise SystemExit("GPS-first 尚在驗證，只能唯讀預覽")
     if args.batch_hours <= 0 or 24 % args.batch_hours != 0:
@@ -531,7 +602,12 @@ def run(client: Any, args: argparse.Namespace) -> int:
         if not hello.get("isWritablePrimary") and args.execute:
             raise SystemExit("目前連線節點不是 writable primary，停止清理")
 
-        gps_first = args.gps_first_preview or args.gps_first_recovery is not None
+        hybrid_preview = getattr(args, "hybrid_preview", False)
+        hybrid_pilot = getattr(args, "hybrid_pilot_manifest", None) is not None
+        hybrid = hybrid_preview or hybrid_pilot
+        if hybrid and args.execute and (hybrid_preview or args.gps_first_recovery is None):
+            raise SystemExit("混合版執行需要已驗證的單日備份")
+        gps_first = hybrid or args.gps_first_preview or args.gps_first_recovery is not None
         db = client.env
         raw_collection = db[RAW_COLLECTION]
         compact_collection = db[COMPACT_COLLECTION]
@@ -563,6 +639,8 @@ def run(client: Any, args: argparse.Namespace) -> int:
             replica_set=hello.get("setName"),
             compact_collection=COMPACT_COLLECTION,
             gps_first_preview=args.gps_first_preview,
+            hybrid_preview=hybrid_preview,
+            hybrid_pilot=hybrid_pilot,
             gps_first_pilot=args.gps_first_recovery is not None,
         )
 
@@ -570,7 +648,7 @@ def run(client: Any, args: argparse.Namespace) -> int:
         deleted_total = 0
         compacted_total = 0
         policy = CompressionPolicy(
-            beacon_changes_create_anchors=not gps_first
+            beacon_changes_create_anchors=not gps_first, hybrid_gps_windows=hybrid
         )
         next_batch_start = (
             floor_to_batch(args.start, args.batch_hours)
@@ -673,7 +751,7 @@ def run(client: Any, args: argparse.Namespace) -> int:
             preview_stats = {}
             if gps_first:
                 preview_stats["encoded_bson_bytes_excluding_indexes"] = sum(
-                    len(BSON.encode(target_document(row, gps_first=True)))
+                    len(BSON.encode(target_document(row, gps_first=True, hybrid=hybrid)))
                     for row in spool.outputs()
                 )
             emit(
@@ -736,8 +814,14 @@ def run(client: Any, args: argparse.Namespace) -> int:
             ):
                 emit("blocked", reason="來源集合與已驗證備份清冊不符，未寫摘要或刪 raw")
                 return 9
+            if hybrid_pilot:
+                if recovery is None or not source_backup_matches(
+                    raw_collection, raw_query, recovery, args.max_time_ms
+                ):
+                    emit("blocked", reason="混合試點 raw 完整內容與備份不符")
+                    return 9
             written = write_compacted(
-                compact_collection, spool.outputs(), gps_first=gps_first
+                compact_collection, spool.outputs(), gps_first=gps_first, hybrid=hybrid
             )
             compacted_total += written
             if spool.output_count:
@@ -759,6 +843,16 @@ def run(client: Any, args: argparse.Namespace) -> int:
                         expected_represented=valid_count,
                     )
                     return 6
+
+            if hybrid_pilot:
+                if not verified_hybrid_target(compact_collection, spool.outputs()):
+                    emit("blocked", reason="混合摘要實際內容核對失敗，保留 raw")
+                    return 9
+                if recovery is None or not source_backup_matches(
+                    raw_collection, raw_query, recovery, args.max_time_ms
+                ):
+                    emit("blocked", reason="混合摘要寫入後 raw 內容已改變，保留 raw")
+                    return 9
 
             deleted_count = 0
             for identities in chunks(spool.ids(), 1000):

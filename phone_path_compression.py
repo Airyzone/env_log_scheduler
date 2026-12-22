@@ -25,6 +25,7 @@ class CompressionPolicy:
     moving_interval: timedelta = timedelta(minutes=10)
     stationary_interval: timedelta = timedelta(minutes=30)
     beacon_changes_create_anchors: bool = True
+    hybrid_gps_windows: bool = False
 
 
 def normalize_beacon_ids(value: Any) -> Tuple[str, ...]:
@@ -147,7 +148,7 @@ class AdaptivePhonePathCompressor:
         self._pending_first_owned_at: Optional[datetime] = None
         self._pending_max_gap = timedelta(0)
 
-    def add(self, record: Record) -> Optional[Record]:
+    def add(self, record: Record, *, force_anchor: bool = False) -> Optional[Record]:
         current = normalize_record(record)
         if current is None:
             return None
@@ -190,7 +191,7 @@ class AdaptivePhonePathCompressor:
             return output
 
         self._pending_count += 1
-        should_keep = self._should_keep(current)
+        should_keep = force_anchor or self._should_keep(current)
         self._previous_raw = self._last_raw
         self._last_raw = current
         if not should_keep:
@@ -311,3 +312,82 @@ def compress_records(
     if final is not None:
         output.append(final)
     return output
+
+
+class HybridPhonePathCompressor:
+    """Bounded look-ahead for GPS geometry, reusing the same ownership logic.
+
+    A 30-second window is classified only after its boundary is known.
+    A long observation hole keeps its two real endpoints, never interpolates.
+    Oversized windows fail closed before any compact target writes.
+    """
+
+    MAX_WINDOW_ROWS = 2048
+    MAX_PENDING_ROWS = 2048
+    GAP = timedelta(minutes=3)
+    WINDOW = timedelta(seconds=30)
+
+    def __init__(self, policy: CompressionPolicy) -> None:
+        if policy.beacon_changes_create_anchors:
+            raise ValueError("hybrid requires GPS-first observation ownership")
+        self.compressor = AdaptivePhonePathCompressor(policy)
+        self.window: List[Tuple[Record, Record]] = []
+        self.force_start = True
+
+    @property
+    def retained_rows(self) -> int:
+        return len(self.window) + self.compressor._pending_count
+
+    def add(self, record: Record) -> List[Record]:
+        point = normalize_record(record)
+        if point is None:
+            return []
+        emitted: List[Record] = []
+        if self.window:
+            first = self.window[0][1]
+            last = self.window[-1][1]
+            if point["uuid"] != first["uuid"] or point["datetime"] < last["datetime"]:
+                raise ValueError("hybrid records must have one UUID and sorted datetime")
+            gap = point["datetime"] - last["datetime"] > self.GAP
+            if gap or point["datetime"] - first["datetime"] >= self.WINDOW:
+                emitted = self._flush(force_end=gap)
+                self.force_start = gap
+        if len(self.window) >= self.MAX_WINDOW_ROWS:
+            raise ValueError("hybrid window row limit exceeded")
+        self.window.append((record, point))
+        return emitted
+
+    def _flush(self, *, force_end: bool) -> List[Record]:
+        if not self.window:
+            return []
+        first, last = self.window[0][1], self.window[-1][1]
+        stationary = (
+            len(self.window) >= 3
+            and last["datetime"] - first["datetime"] >= timedelta(seconds=10)
+            and haversine_meters(first, last) <= 10
+            and all(haversine_meters(first, pt) <= 15 for _, pt in self.window)
+        )
+        emitted = []
+        anchor = previous = first
+        accumulated = 0.0
+        for i, (raw, point) in enumerate(self.window):
+            end = i == len(self.window) - 1
+            accumulated += haversine_meters(previous, point)
+            forced = ((i == 0 and self.force_start) or (end and force_end))
+            if not stationary:
+                forced = forced or i == 0 or end or (
+                    haversine_meters(anchor, point) >= 5 or accumulated >= 15
+                )
+            if forced:
+                anchor, accumulated = point, 0.0
+            result = self.compressor.add(
+                raw, force_anchor=forced or self.compressor._pending_count >= self.MAX_PENDING_ROWS - 1
+            )
+            if result is not None:
+                emitted.append(result)
+            previous = point
+        self.window.clear()
+        return emitted
+
+    def finish(self) -> List[Record]:
+        return self._flush(force_end=True)
