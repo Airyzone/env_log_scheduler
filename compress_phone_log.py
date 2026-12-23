@@ -211,27 +211,50 @@ def valid_query(start: datetime, end: datetime) -> Dict[str, Any]:
     return query
 
 
+def parse_reserved_history_days(value: str) -> frozenset[datetime]:
+    """Explicit exact-day maintenance quarantine; remains after fence closes."""
+    days = set()
+    for item in value.split(","):
+        day = item.strip()
+        if not day:
+            continue
+        parsed = datetime.strptime(day, "%Y-%m-%d")
+        if parsed.strftime("%Y-%m-%d") != day:
+            raise ValueError("invalid reserved phone history date")
+        days.add(parsed)
+    return frozenset(days)
+
+
 def next_valid_batch_start(
     raw_collection: Any,
     start: Optional[datetime],
     cutoff: datetime,
     batch_hours: int,
     max_time_ms: int,
+    *,
+    reserved_days: frozenset[datetime] = frozenset(),
 ) -> Optional[datetime]:
-    """從仍未處理的有效 raw 續跑，不讓保留的無效資料重置進度。"""
-    oldest = raw_collection.find_one(
-        valid_query(start or datetime.min, cutoff),
-        {"_id": 0, "datetime": 1},
-        sort=[("datetime", pymongo.ASCENDING)],
-        hint=RAW_DATETIME_INDEX,
-        max_time_ms=max_time_ms,
-    )
-    if oldest is None:
-        return None
-    timestamp = oldest.get("datetime")
-    if not isinstance(timestamp, datetime):
-        raise ValueError("有效 phone_log 的 datetime 必須是 BSON date")
-    return floor_to_batch(timestamp, batch_hours)
+    """從仍未處理的有效 raw 續跑，略過明確保留的歷史回補日期。"""
+    lower = start or datetime.min
+    while lower < cutoff:
+        oldest = raw_collection.find_one(
+            valid_query(lower, cutoff),
+            {"_id": 0, "datetime": 1},
+            sort=[("datetime", pymongo.ASCENDING)],
+            hint=RAW_DATETIME_INDEX,
+            max_time_ms=max_time_ms,
+        )
+        if oldest is None:
+            return None
+        timestamp = oldest.get("datetime")
+        if not isinstance(timestamp, datetime):
+            raise ValueError("有效 phone_log 的 datetime 必須是 BSON date")
+        day = timestamp.replace(hour=0, minute=0, second=0, microsecond=0)
+        if day in reserved_days:
+            lower = day + timedelta(days=1)
+            continue
+        return floor_to_batch(timestamp, batch_hours)
+    return None
 
 
 def source_pipeline(start: datetime, end: datetime) -> List[Dict[str, Any]]:
@@ -509,6 +532,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="單日混合版試點：完整原始備份已驗證還原且內容雜湊相符",
     )
     parser.add_argument(
+        "--hybrid-queue-dir", type=Path,
+        help="常態混合版：依最舊有效完整日期選取已驗證還原的清冊，缺少即停止",
+    )
+    parser.add_argument(
+        "--hybrid-data-volume", type=Path,
+        help="常態混合版正式 MongoDB 資料磁碟掛載路徑",
+    )
+    parser.add_argument(
         "--execute",
         action="store_true",
         help="實際寫入 phone_log_10min 並刪除已驗證的 raw rows",
@@ -542,7 +573,7 @@ def verified_gps_first_recovery(args: argparse.Namespace) -> Optional[Dict[str, 
         ):
             raise ValueError("清冊日期、還原驗證、雜湊或來源筆數不符")
         path = Path(manifest["backup_path"])
-        if not path.is_absolute() or not path.is_file():
+        if not path.is_absolute() or not path.is_file() or path.stat().st_size > 128 * 1024**2:
             raise ValueError("找不到備份檔")
         with path.open("rb") as backup:
             if hashlib.file_digest(backup, "sha256").hexdigest() != manifest["backup_sha256"]:
@@ -552,8 +583,55 @@ def verified_gps_first_recovery(args: argparse.Namespace) -> Optional[Dict[str, 
         raise SystemExit("GPS-first 試點未通過原始備份驗證") from None
 
 
+def queue_recovery(args: argparse.Namespace, day: datetime) -> Dict[str, Any]:
+    """Use only the manifest for the oldest eligible day; never skip or fall back."""
+    try:
+        root = args.hybrid_queue_dir.resolve(strict=True)
+        volume = args.hybrid_data_volume.resolve(strict=True)
+        # Leave 6 GiB and 20% free, with an additional 1 GiB batch margin.
+        for path in (root, volume):
+            usage = shutil.disk_usage(path)
+            if usage.free < max(6 * 1024**3, usage.total // 5) + 1024**3:
+                raise ValueError("常態混合版磁碟保護門檻不足")
+        day_dir = root / day.date().isoformat()
+        if day_dir.resolve(strict=True) != day_dir or not day_dir.is_dir():
+            raise ValueError("日期備份資料夾缺少或非預期路徑")
+        manifest_path = day_dir / "verified.json"
+        backup_path = day_dir / "phone_log.raw.bson"
+        if manifest_path.is_symlink() or backup_path.is_symlink():
+            raise ValueError("備份不可為符號連結")
+        if manifest_path.stat().st_size > 65_536:
+            raise ValueError("清冊過大")
+        manifest = json.loads(manifest_path.read_text())
+        if manifest.get("backup_path") != str(backup_path):
+            raise ValueError("清冊備份路徑不符")
+        exact = argparse.Namespace(**vars(args))
+        exact.start, exact.cutoff = day, day + timedelta(days=1)
+        exact.hybrid_pilot_manifest = manifest_path
+        recovery = verified_gps_first_recovery(exact)
+        if recovery is None:
+            raise ValueError("缺少已驗證的還原清冊")
+        return recovery
+    except (OSError, ValueError, TypeError, AttributeError, SystemExit):
+        raise SpoolError(
+            f"{day.date().isoformat()} 常態混合版備份、清冊或磁碟保護未通過；保留來源，不使用舊模式"
+        ) from None
+
+
 def main() -> int:
     args = build_parser().parse_args()
+    if args.hybrid_queue_dir is not None or args.hybrid_data_volume is not None:
+        if (
+            args.hybrid_queue_dir is None or args.hybrid_data_volume is None
+            or not args.hybrid_queue_dir.is_absolute()
+            or not args.hybrid_data_volume.is_absolute()
+            or not args.execute or args.start is not None
+            or args.hybrid_preview or args.gps_first_preview
+            or args.hybrid_pilot_manifest or args.gps_first_pilot_manifest
+            or args.batch_hours != 24 or args.max_batches != 1
+            or args.cutoff != floor_to_batch(args.cutoff, 24)
+        ):
+            raise SystemExit("常態混合版需獨立執行完整單日與已驗證備份隊列，不可混用模式")
     if args.hybrid_preview and (args.execute or args.gps_first_preview or args.gps_first_pilot_manifest or args.hybrid_pilot_manifest):
         raise SystemExit("混合版尚在驗證，只能單獨唯讀預覽")
     if args.gps_first_preview and args.execute:
@@ -603,11 +681,15 @@ def run(client: Any, args: argparse.Namespace) -> int:
             raise SystemExit("目前連線節點不是 writable primary，停止清理")
 
         hybrid_preview = getattr(args, "hybrid_preview", False)
-        hybrid_pilot = getattr(args, "hybrid_pilot_manifest", None) is not None
+        hybrid_queue = getattr(args, "hybrid_queue_dir", None) is not None
+        hybrid_pilot = getattr(args, "hybrid_pilot_manifest", None) is not None or hybrid_queue
         hybrid = hybrid_preview or hybrid_pilot
-        if hybrid and args.execute and (hybrid_preview or args.gps_first_recovery is None):
+        if hybrid and args.execute and (hybrid_preview or (args.gps_first_recovery is None and not hybrid_queue)):
             raise SystemExit("混合版執行需要已驗證的單日備份")
         gps_first = hybrid or args.gps_first_preview or args.gps_first_recovery is not None
+        reserved_days = parse_reserved_history_days(os.environ.get("PHONE_LOG_HISTORY_RESERVED_DATES", ""))
+        if args.start is not None and floor_to_batch(args.start, 24) in reserved_days:
+            raise SpoolError("指定日期屬於歷史回補保留範圍，不得由一般壓縮改寫")
         db = client.env
         raw_collection = db[RAW_COLLECTION]
         compact_collection = db[COMPACT_COLLECTION]
@@ -641,6 +723,7 @@ def run(client: Any, args: argparse.Namespace) -> int:
             gps_first_preview=args.gps_first_preview,
             hybrid_preview=hybrid_preview,
             hybrid_pilot=hybrid_pilot,
+            hybrid_queue=hybrid_queue,
             gps_first_pilot=args.gps_first_recovery is not None,
         )
 
@@ -665,6 +748,7 @@ def run(client: Any, args: argparse.Namespace) -> int:
                 args.cutoff,
                 args.batch_hours,
                 args.max_time_ms,
+                reserved_days=reserved_days,
             )
             if batch_start is None:
                 emit(
@@ -677,6 +761,9 @@ def run(client: Any, args: argparse.Namespace) -> int:
             batch_end = min(
                 batch_start + timedelta(hours=args.batch_hours), args.cutoff
             )
+            if hybrid_queue:
+                args.gps_first_recovery = queue_recovery(args, batch_start)
+                emit("hybrid_queue_verified", day=batch_start.date().isoformat())
             raw_query = batch_query(batch_start, batch_end)
             valid_source_query = valid_query(batch_start, batch_end)
             raw_count = raw_collection.count_documents(
@@ -854,6 +941,11 @@ def run(client: Any, args: argparse.Namespace) -> int:
                     emit("blocked", reason="混合摘要寫入後 raw 內容已改變，保留 raw")
                     return 9
 
+            if hybrid_queue:
+                if queue_recovery(args, batch_start) != recovery:
+                    emit("blocked", reason="常態混合版清冊已改變，保留 raw")
+                    return 9
+
             deleted_count = 0
             for identities in chunks(spool.ids(), 1000):
                 delete_result = raw_collection.delete_many(
@@ -898,6 +990,7 @@ def run(client: Any, args: argparse.Namespace) -> int:
             args.cutoff,
             args.batch_hours,
             args.max_time_ms,
+            reserved_days=reserved_days,
         )
         emit(
             "run_limit_reached" if pending_start is not None else "complete",

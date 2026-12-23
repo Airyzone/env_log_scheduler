@@ -172,6 +172,13 @@ def job_compress_phone_log():
     if pilot_requested and not all((pilot_run_date, pilot_source_date, pilot_manifest)):
         raise ValueError("GPS-first 試點缺少完整配置，保留來源")
     pilot_active = pilot_requested and pilot_run_date == now.date().isoformat()
+    hybrid_queue = os.environ.get("PHONE_LOG_HYBRID_QUEUE_DIR", "").strip()
+    hybrid_volume = os.environ.get("PHONE_LOG_HYBRID_DATA_VOLUME", "").strip()
+    if hybrid_queue or hybrid_volume:
+        if not hybrid_queue or not hybrid_volume or pilot_requested:
+            raise ValueError("常態混合版設定不完整或混用試點，保留來源")
+        # The retention cutoff may fall in the middle of a day.
+        cutoff = cutoff.replace(hour=0, minute=0, second=0, microsecond=0)
     if pilot_active:
         pilot_start = datetime.fromisoformat(pilot_source_date)
         if pilot_start.isoformat() != pilot_source_date + "T00:00:00":
@@ -200,6 +207,13 @@ def job_compress_phone_log():
     execute = os.environ.get(
         "PHONE_LOG_COMPACTION_EXECUTE", "0"
     ).strip().lower()
+    if hybrid_queue:
+        if execute not in {"1", "true", "yes", "on"}:
+            raise ValueError("常態混合版需要原有執行開關")
+        if command[command.index("--batch-hours") + 1] != "24" or command[command.index("--max-batches") + 1] != "1":
+            raise ValueError("常態混合版每日只允許一個完整日期")
+        command.extend(["--hybrid-queue-dir", hybrid_queue,
+                        "--hybrid-data-volume", hybrid_volume])
     if pilot_active:
         if execute not in {"1", "true", "yes", "on"}:
             raise ValueError("GPS-first 正式試點需要原有執行開關")

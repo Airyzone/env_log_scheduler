@@ -311,3 +311,30 @@ def test_hybrid_pilot_is_armed_for_one_night_only(monkeypatch):
         now.return_value = datetime(2026, 12, 24, 3, 0)
         main.job_compress_phone_log()
         assert "--hybrid-pilot-manifest" not in run.call_args.args[0]
+
+
+def test_hybrid_queue_every_night_without_pilot_or_old_fallback(monkeypatch):
+    import pytest
+    from datetime import datetime
+    for key, value in {
+        "PHONE_LOG_COMPACTION_ENABLED": "1",
+        "PHONE_LOG_COMPACTION_EXECUTE": "1",
+        "PHONE_LOG_COMPACTION_MAX_BATCHES": "1",
+        "PHONE_LOG_COMPACTION_BATCH_HOURS": "24",
+        "PHONE_LOG_HYBRID_QUEUE_DIR": "/fixture/queue",
+        "PHONE_LOG_HYBRID_DATA_VOLUME": "/fixture/data",
+    }.items():
+        monkeypatch.setenv(key, value)
+    with patch("main.subprocess.run") as run, patch("main.legacy_taiwan_now") as now:
+        run.return_value = Mock(returncode=0, stdout='{"event":"complete"}', stderr="")
+        for day in (23, 24):
+            now.return_value = datetime(2026, 12, day, 3)
+            main.job_compress_phone_log()
+            command = run.call_args.args[0]
+            assert "--hybrid-queue-dir" in command and "--execute" in command
+            assert command[command.index("--cutoff")+1].endswith("T00:00:00")
+        monkeypatch.delenv("PHONE_LOG_HYBRID_DATA_VOLUME")
+        run.reset_mock()
+        with pytest.raises(ValueError, match="設定不完整"):
+            main.job_compress_phone_log()
+        run.assert_not_called()

@@ -659,3 +659,88 @@ def test_hybrid_preview_cannot_execute():
         with pytest.raises(SystemExit, match="只能單獨唯讀預覽"):
             compress_phone_log.main()
         connect.assert_not_called()
+
+
+def _queue_args(tmp_path, rows):
+    from unittest.mock import Mock
+    source_dir = tmp_path / "2024-10-16"
+    source_dir.mkdir()
+    _, backup = _gps_pilot_args(source_dir, rows)
+    final = source_dir / "phone_log.raw.bson"
+    backup.rename(final)
+    path = source_dir / "verified.json"
+    manifest = json.loads(path.read_text())
+    manifest["backup_path"] = str(final)
+    path.write_text(json.dumps(manifest))
+    return (["--cutoff", "2024-10-20", "--hybrid-queue-dir", str(tmp_path),
+             "--hybrid-data-volume", str(tmp_path), "--execute"], final,
+            Mock(total=32*1024**3, free=12*1024**3))
+
+
+def test_queue_oldest_verified_day_only_and_keeps_next_day(tmp_path):
+    from datetime import timedelta
+    rows = [_valid_record(datetime(2024, 10, 16, 1) + timedelta(seconds=i), str(i))
+            for i in range(10)]
+    after = _valid_record(datetime(2024, 10, 17, 1), "next")
+    args, backup, usage = _queue_args(tmp_path, rows)
+    client = _Client(raw_documents=[*rows, after])
+    with patch.object(compress_phone_log.shutil, "disk_usage", return_value=usage):
+        code, events = _run_main(client, *args)
+    assert code == 0 and backup.exists()
+    assert client.env["phone_log"].documents == [after]
+    summaries = client.env["phone_log_10min"].documents
+    assert {d["compression_mode"] for d in summaries} == {"adaptive_gps_hybrid"}
+    assert sum(d["source_count"] for d in summaries) == len(rows)
+    assert events[-1]["event"] == "run_limit_reached"
+
+
+def test_queue_missing_oldest_never_skips_to_later_manifest(tmp_path):
+    rows = [_valid_record(datetime(2024, 10, 16, 1))]
+    args, _, usage = _queue_args(tmp_path, rows)
+    prior = _valid_record(datetime(2024, 10, 15, 1), "earlier")
+    client = _Client(raw_documents=[prior, *rows])
+    with patch.object(compress_phone_log.shutil, "disk_usage", return_value=usage):
+        code, events = _run_main(client, *args)
+    assert code == 8 and events[-1]["event"] == "blocked"
+    assert len(client.env["phone_log"].documents) == 2
+    assert not client.env["phone_log_10min"].documents
+
+
+def test_queue_backup_mutated_and_disk_low_fail_closed(tmp_path):
+    rows = [_valid_record(datetime(2024, 10, 16, 1))]
+    args, backup, usage = _queue_args(tmp_path, rows)
+    usage.free = 6*1024**3
+    client = _Client(raw_documents=rows)
+    with patch.object(compress_phone_log.shutil, "disk_usage", return_value=usage):
+        assert _run_main(client, *args)[0] == 8
+    usage.free = 12*1024**3
+    backup.write_bytes(b"tampered")
+    with patch.object(compress_phone_log.shutil, "disk_usage", return_value=usage):
+        assert _run_main(client, *args)[0] == 8
+    assert client.env["phone_log"].documents == rows
+    assert not client.env["phone_log_10min"].documents
+
+
+def test_queue_same_id_changed_raw_rejected(tmp_path):
+    rows = [_valid_record(datetime(2024, 10, 16, 1))]
+    args, _, usage = _queue_args(tmp_path, rows)
+    changed = [dict(rows[0], lat=26.1)]
+    client = _Client(raw_documents=changed)
+    with patch.object(compress_phone_log.shutil, "disk_usage", return_value=usage):
+        assert _run_main(client, *args)[0] == 9
+    assert client.env["phone_log"].documents == changed
+    assert not client.env["phone_log_10min"].documents
+
+
+def test_queue_refuses_partial_window_and_mixed_modes(tmp_path):
+    import pytest
+    args = ["--hybrid-queue-dir", str(tmp_path), "--hybrid-data-volume",
+            str(tmp_path), "--execute"]
+    for extra in (["--cutoff", "2024-10-20T03:00:00"],
+                  ["--cutoff", "2024-10-20", "--max-batches", "2"],
+                  ["--cutoff", "2024-10-20", "--hybrid-preview"]):
+        with patch.object(sys, "argv", ["compress_phone_log.py", *args, *extra]), \
+             patch.object(compress_phone_log.pymongo, "MongoClient") as connect:
+            with pytest.raises(SystemExit, match="常態混合版"):
+                compress_phone_log.main()
+            connect.assert_not_called()
